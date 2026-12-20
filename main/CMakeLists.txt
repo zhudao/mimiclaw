@@ -16,6 +16,7 @@ idf_component_register(
         "memory/session_mgr.c"
         "gateway/ws_server.c"
         "cli/serial_cli.c"
+        "cli/skill_version.c"
         "cli/offline_skill.c"
         "proxy/http_proxy.c"
         "cron/cron_service.c"
@@ -37,7 +38,7 @@ idf_component_register(
     INCLUDE_DIRS
         "."
     REQUIRES
-        nvs_flash esp_wifi esp_netif esp_http_client esp_http_server
+        nvs_flash mbedtls esp_wifi esp_netif esp_http_client esp_http_server
         esp_https_ota esp_event json spiffs console vfs app_update esp-tls
         esp_timer esp_websocket_client esp_driver_gpio lua
 )
@@ -45,4 +46,7 @@ idf_component_register(
 if(CONFIG_MIMI_BENCHMARK)
     target_sources(${COMPONENT_LIB} PRIVATE "experiment_probe.c")
     target_compile_definitions(${COMPONENT_LIB} PRIVATE MIMI_MEMORY_EXPERIMENTS=1)
+else()
+    target_sources(${COMPONENT_LIB} PRIVATE "gateway/activity.c")
+    target_add_binary_data(${COMPONENT_LIB} "gateway/activity.html" TEXT)
 endif()

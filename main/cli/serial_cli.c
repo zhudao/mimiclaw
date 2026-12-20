@@ -21,8 +21,10 @@
 #include "cron/cron_service.h"
 #include "heartbeat/heartbeat.h"
 #include "skills/skill_loader.h"
+#include "skill_version.h"
 
 #include <string.h>
+#include <inttypes.h>
 #include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -146,6 +148,27 @@ static int cmd_wifi_status(int argc, char **argv)
     printf("WiFi connected: %s\n", wifi_manager_is_connected() ? "yes" : "no");
     printf("IP: %s\n", wifi_manager_get_ip());
     return 0;
+}
+
+static int cmd_tg_owner(int argc, char **argv)
+{
+    bool set = argc == 3 && !strcmp(argv[1], "set");
+    bool clear = argc == 2 && !strcmp(argv[1], "clear");
+    if (set || clear) {
+        esp_err_t err = telegram_owner_set(set ? argv[2] : NULL);
+        if (err != ESP_OK) {
+            printf("Owner change failed (%s). Check tg_owner status.\n", esp_err_to_name(err));
+            return 1;
+        }
+    } else if (argc != 1 && !(argc == 2 && !strcmp(argv[1], "status"))) {
+        puts("Usage: tg_owner status | set <telegram_user_id> | clear");
+        return 1;
+    }
+    int64_t id = telegram_owner_get();
+    if (id < 0) puts("Telegram inbound blocked (storage error).");
+    else if (!id) puts("Telegram owner filter off.");
+    else printf("Telegram private messages only from %" PRId64 "\n", id);
+    return id < 0;
 }
 
 /* --- set_tg_token command --- */
@@ -902,7 +925,7 @@ static int cmd_config_reset(int argc, char **argv)
             nvs_close(nvs);
         }
     }
-    printf("All NVS config cleared. Build-time defaults will be used on restart.\n");
+    printf("Connection reset requested. Telegram owner and saved offline job unchanged.\n");
     return 0;
 }
 
@@ -1322,6 +1345,41 @@ static int cmd_mem_stat(int argc, char **argv)
     return 0;
 }
 
+static void print_decision(const char *leader, int score, int matches,
+                           size_t members, size_t required, size_t left, void *ctx)
+{
+    (void)ctx;
+    printf("%-4s score=%d matches=%d slots=%zu need=%zu left=%zu lead=%s\n",
+           required <= left ? "KEEP" : "SKIP", score, matches, members, required, left, leader);
+}
+
+static int cmd_mem_explain(int argc, char **argv)
+{
+    long budget = MIMI_PROFILE_RENDER_BUDGET;
+    char *end = NULL;
+    if (argc == 3) budget = strtol(argv[2], &end, 10);
+    if (argc > 3 || (end && *end) || budget <= 0 || budget > MIMI_PROFILE_RENDER_BUDGET) {
+        printf("Usage: mem_explain [\"query\"] [bytes from 1 to %d]\n", MIMI_PROFILE_RENDER_BUDGET);
+        return 1;
+    }
+    char *buf = heap_caps_malloc(budget + 1, MALLOC_CAP_SPIRAM);
+    if (!buf) { puts("Out of memory."); return 1; }
+    printf("Profile preview L%d, query ranking %s, budget %ld bytes\n",
+           mem_level_get(), profile_store_query_ranking() ? "on" : "off", budget);
+    if (!mem_level_slots_enabled() || !context_recall_enabled())
+        puts("Profile recall is disabled. This preview is hypothetical.");
+    size_t shown, total;
+    esp_err_t err = profile_preview(buf, budget + 1, budget, argc > 1 ? argv[1] : NULL,
+                                    &shown, &total, print_decision, NULL);
+    if (err == ESP_OK) {
+        printf("Selected %zu/%zu slots, %zu/%ld bytes\n%s", shown, total, strlen(buf), budget, buf);
+    } else {
+        printf("Cannot preview profile: %s\n", esp_err_to_name(err));
+    }
+    free(buf);
+    return err == ESP_OK ? 0 : 1;
+}
+
 static int cmd_mem_dump(int argc, char **argv)
 {
     /* Renders through the ordinary budget path, so what is printed is exactly
@@ -1723,6 +1781,13 @@ esp_err_t serial_cli_init(void)
     };
     esp_console_cmd_register(&mem_stat_cmd);
 
+    esp_console_cmd_t mem_explain_cmd = {
+        .command = "mem_explain",
+        .help = "Preview profile selection without recording hits: [quoted query] [bytes]",
+        .func = &cmd_mem_explain,
+    };
+    esp_console_cmd_register(&mem_explain_cmd);
+
     esp_console_cmd_t mem_dump_cmd = {
         .command = "mem_dump",
         .help = "Render slot memory as a turn would (optional query argument)",
@@ -1880,6 +1945,14 @@ esp_err_t serial_cli_init(void)
     const esp_console_cmd_t luat_cmd = { .command = "lua_tools", .help = "Show or set the scripted-skill tier",
         .func = &cmd_lua_tools, .argtable = &luat_args };
     esp_console_cmd_register(&luat_cmd);
+    if (!MIMI_BENCHMARK_ENABLED) {
+        const esp_console_cmd_t version_cmd = {
+            .command = "skill_version",
+            .help = "skill_version save|status|restore <skill> (Lua script only)",
+            .func = cmd_skill_version,
+        };
+        ESP_ERROR_CHECK(esp_console_cmd_register(&version_cmd));
+    }
     const esp_console_cmd_t exp_cmd = { .command = "exp",
         .help = "exp [plan=on|off] [k=N] [guards=on|off] [fault=permille] [lua=on|off]: set and show experiment switches",
         .func = &cmd_exp };
@@ -1917,6 +1990,13 @@ esp_err_t serial_cli_init(void)
         .func = &cmd_wifi_scan,
     };
     esp_console_cmd_register(&wifi_scan_cmd);
+
+    const esp_console_cmd_t owner_cmd = {
+        .command = "tg_owner",
+        .help = "Telegram inbound filter: status | set <user_id> | clear",
+        .func = &cmd_tg_owner,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&owner_cmd));
 
     /* set_tg_token */
     tg_token_args.token = arg_str1(NULL, NULL, "<token>", "Telegram bot token");
@@ -2116,7 +2196,7 @@ esp_err_t serial_cli_init(void)
     /* config_reset */
     esp_console_cmd_t config_reset_cmd = {
         .command = "config_reset",
-        .help = "Clear all NVS overrides, revert to build-time defaults",
+        .help = "Reset connection settings, preserving Telegram owner and offline job",
         .func = &cmd_config_reset,
     };
     esp_console_cmd_register(&config_reset_cmd);
