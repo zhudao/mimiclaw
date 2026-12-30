@@ -1,5 +1,9 @@
 #include "experiment_probe.h"
 #include "serial_cli.h"
+#include "heuge/heuge.h"
+#include "onboard/device_pair.h"
+#include "cli_search.h"
+#include "clock/clock_service.h"
 #include "offline_skill.h"
 #include "mimi_config.h"
 #include "memory/mem_level.h"
@@ -42,7 +46,6 @@
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/semphr.h"
 
 static const char *TAG = "cli";
 
@@ -136,8 +139,12 @@ static int cmd_wifi_set(int argc, char **argv)
         arg_print_errors(stderr, wifi_set_args.end, argv[0]);
         return 1;
     }
-    wifi_manager_set_credentials(wifi_set_args.ssid->sval[0],
-                                  wifi_set_args.password->sval[0]);
+    esp_err_t err = wifi_manager_set_credentials(wifi_set_args.ssid->sval[0],
+                                                 wifi_set_args.password->sval[0]);
+    if (err != ESP_OK) {
+        printf("WiFi save failed (%s). Check credentials and retry.\n", esp_err_to_name(err));
+        return 1;
+    }
     printf("WiFi credentials saved. Restart to apply.\n");
     return 0;
 }
@@ -861,8 +868,8 @@ static void print_config(const char *label, const char *ns, const char *key,
         display = build_val;
     }
 
-    if (mask && strlen(display) > 6 && strcmp(display, "(empty)") != 0) {
-        printf("  %-14s: %.4s****  [%s]\n", label, display, source);
+    if (mask && strcmp(source, "not set") != 0) {
+        printf("  %-14s: ****  [%s]\n", label, source);
     } else {
         printf("  %-14s: %s  [%s]\n", label, display, source);
     }
@@ -983,22 +990,6 @@ static struct {
     struct arg_end *end;
 } web_search_args;
 
-typedef struct {
-    const char *input_json;
-    char *output;
-    size_t output_size;
-    esp_err_t err;
-    SemaphoreHandle_t done;
-} web_search_task_ctx_t;
-
-static void web_search_task(void *arg)
-{
-    web_search_task_ctx_t *task_ctx = (web_search_task_ctx_t *)arg;
-    task_ctx->err = tool_web_search_execute(task_ctx->input_json, task_ctx->output, task_ctx->output_size);
-    xSemaphoreGive(task_ctx->done);
-    vTaskDelete(NULL);
-}
-
 static bool json_escape_string(const char *in, char *out, size_t out_size)
 {
     if (!in || !out || out_size == 0) return false;
@@ -1052,60 +1043,7 @@ static int cmd_web_search(int argc, char **argv)
         return 1;
     }
 
-    char *output = calloc(1, 4096);
-    if (!output) {
-        printf("Out of memory.\n");
-        return 1;
-    }
-
-    web_search_task_ctx_t *ctx = calloc(1, sizeof(*ctx));
-    char *input_copy = strdup(input_json);
-    if (!ctx || !input_copy) {
-        free(input_copy);
-        free(ctx);
-        free(output);
-        printf("Out of memory.\n");
-        return 1;
-    }
-
-    ctx->input_json = input_copy;
-    ctx->output = output;
-    ctx->output_size = 4096;
-    ctx->done = xSemaphoreCreateBinary();
-    if (!ctx->done) {
-        free(input_copy);
-        free(ctx);
-        free(output);
-        printf("Out of memory.\n");
-        return 1;
-    }
-
-    if (xTaskCreate(web_search_task, "cli_web_search", 20 * 1024, ctx, 5, NULL) != pdPASS) {
-        vSemaphoreDelete(ctx->done);
-        free(input_copy);
-        free(ctx);
-        free(output);
-        printf("Failed to start web_search task.\n");
-        return 1;
-    }
-
-    if (xSemaphoreTake(ctx->done, pdMS_TO_TICKS(45000)) != pdTRUE) {
-        printf("web_search status: timeout\n");
-        vSemaphoreDelete(ctx->done);
-        free(input_copy);
-        free(ctx);
-        free(output);
-        return 1;
-    }
-    esp_err_t err = ctx->err;
-    vSemaphoreDelete(ctx->done);
-    free(input_copy);
-    free(ctx);
-
-    printf("web_search status: %s\n", esp_err_to_name(err));
-    printf("%s\n", output[0] ? output : "(empty)");
-    free(output);
-    return (err == ESP_OK) ? 0 : 1;
+    return cli_web_search(input_json);
 }
 
 /* --- restart command --- */
@@ -1666,6 +1604,29 @@ static int cmd_chat_reset(int argc, char **argv)
     s_chat_len = 0;
     if (s_chat_buf) s_chat_buf[0] = '\0';
     printf("message buffer cleared\n");
+    return 0;
+}
+
+/* Local observations only. No requests, prompts, IDs or credentials. */
+static int cmd_doctor(int argc, char **argv)
+{
+    size_t total = 0, used = 0;
+    printf("WiFi: %s\n", wifi_manager_is_connected() ? "connected" :
+           wifi_manager_has_credentials() ? "disconnected" : "not configured");
+    printf("Clock: %s\n", clock_service_valid(time(NULL)) ? "date plausible" : "not set");
+    printf("Model key: %s. %s\n", llm_key_configured() ? "present" : "missing",
+           model_hint(llm_last_result()));
+    int64_t owner = telegram_owner_get();
+    printf("Telegram input: %s\n", owner < 0 ? "blocked" : owner ? "owner only" : "unrestricted");
+    if (esp_spiffs_info(NULL, &total, &used) == ESP_OK && total >= used)
+        printf("SPIFFS: %zu / %zu bytes free\n", total - used, total);
+    else puts("SPIFFS unavailable");
+    printf("Free internal RAM: %zu bytes, PSRAM: %zu bytes\n",
+           heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+           heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
+    unsigned runs;
+    const char *state = offline_skill_status(&runs);
+    printf("Local automation: %s, completed=%u\n", state, runs);
     return 0;
 }
 
@@ -2244,8 +2205,16 @@ esp_err_t serial_cli_init(void)
     };
     esp_console_cmd_register(&restart_cmd);
 
+    heuge_register();
+    ESP_ERROR_CHECK(device_pair_register());
+
     /* Start REPL */
     if (!MIMI_BENCHMARK_ENABLED) ESP_ERROR_CHECK(offline_skill_register());
+    const esp_console_cmd_t doctor = {
+        .command = "doctor", .help = "Local device and last model diagnostics",
+        .func = cmd_doctor,
+    };
+    ESP_ERROR_CHECK(esp_console_cmd_register(&doctor));
     experiment_register_cli();
     ESP_ERROR_CHECK(esp_console_start_repl(repl));
     ESP_LOGI(TAG, "Serial CLI started");
